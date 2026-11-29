@@ -14,10 +14,13 @@ import { ACCOUNT_TYPE_COLOR } from '@/features/accounts/constants';
 import {
   type CreditCardStatement,
   dueDateForCut,
+  type LedgerStatement,
   shiftStatementCut,
   statementPeriod,
 } from '@/features/accounts/credit-card';
 import { useCreditCardStatements } from '@/features/accounts/statements';
+import { statementAt } from '@/features/accounts/statements-by-cut';
+import { CategoryBreakdown } from '@/features/analysis/components/category-breakdown';
 import { type Transaction, useAccountTransactions } from '@/features/transactions/api';
 import { TransactionRow } from '@/features/transactions/components/transaction-row';
 import { SharedBadge } from '@/features/household/components/shared-badge';
@@ -28,13 +31,13 @@ import { formatDay, formatMonth, formatShortDate, monthRange, today } from '@/li
 import { useThemeColors } from '@/theme/colors';
 
 export default function AccountDetailScreen() {
-  const { id } = useLocalSearchParams<{ id: string }>();
+  const { id, cut: initialCut } = useLocalSearchParams<{ id: string; cut?: string }>();
   const formatAmount = useFormatMoney();
   const colors = useThemeColors();
   const [month, setMonth] = useState(() => monthRange(today()).start);
   const [view, setView] = useState<'period' | 'month'>('period');
   /** Cut that closes the shown statement; null = the one in progress. */
-  const [cut, setCut] = useState<string | null>(null);
+  const [cut, setCut] = useState<string | null>(initialCut ?? null);
 
   const account = useAccount(id);
   const statements = useCreditCardStatements();
@@ -47,12 +50,15 @@ export default function AccountDetailScreen() {
   // Credit cards with a cycle show their movements by statement by default.
   const byPeriod = isCredit && view === 'period' && !!statement && !!statementDay;
   const openCut = statement?.nextCutDate ?? null;
-  const shownCut = cut ?? openCut;
+  // A cut after the one in progress (linked from Análisis) shows the one in progress.
+  const shownCut = cut && openCut && cut < openCut ? cut : openCut;
   const range =
     byPeriod && shownCut && statementDay
       ? statementPeriod(shownCut, statementDay)
       : monthRange(month);
   const transactions = useAccountTransactions(id, range.start, range.end);
+  const shownStatement =
+    byPeriod && shownCut ? statementAt(statements.ledgers[id], shownCut) : null;
 
   // Money in: income and transfers into the account (card payments, for credit cards).
   // Money out: expenses and transfers out of it.
@@ -272,6 +278,10 @@ export default function AccountDetailScreen() {
               </Text>
             </View>
 
+            {shownStatement && shownStatement.total > 0 ? (
+              <ShownStatementCard statement={shownStatement} currency={current.currency} />
+            ) : null}
+
             {sections.length ? (
               <Text className="-mb-3 mt-1 text-lg font-bold text-ink">Movimientos</Text>
             ) : null}
@@ -490,6 +500,11 @@ function PaymentStatus({
         <Text className="text-xs text-ink-muted">
           Último corte el {formatShortDate(s.lastCutDate)}
         </Text>
+        {s.previousUnpaid > 0 ? (
+          <Text className="text-xs font-medium tabular-nums text-expense">
+            Incluye {formatAmount(s.previousUnpaid, currency)} sin pagar de cortes anteriores
+          </Text>
+        ) : null}
         {s.msiPending > 0 ? (
           <Text className="text-xs tabular-nums text-ink-muted">
             Meses sin intereses pendientes: {formatAmount(s.msiPending, currency)}
@@ -535,6 +550,12 @@ function CurrentPeriodCard({
         {p.refunds > 0 ? (
           <PeriodRow label="Devoluciones" value={`-${formatAmount(p.refunds, currency)}`} />
         ) : null}
+        {p.prepaid > 0 ? (
+          <>
+            <PeriodRow label="Ya abonaste" value={`-${formatAmount(p.prepaid, currency)}`} />
+            <PeriodRow label="Te falta" value={formatAmount(p.remaining, currency)} />
+          </>
+        ) : null}
       </View>
     </View>
   );
@@ -545,6 +566,80 @@ function PeriodRow({ label, value }: { label: string; value: string }) {
     <View className="flex-row justify-between gap-3">
       <Text className="flex-shrink text-sm text-ink-muted">{label}</Text>
       <Text className="text-sm font-semibold tabular-nums text-ink">{value}</Text>
+    </View>
+  );
+}
+
+/** The statement shown by period: how it was paid and what it was spent on. */
+function ShownStatementCard({
+  statement: s,
+  currency,
+}: {
+  statement: LedgerStatement;
+  currency: string;
+}) {
+  const formatAmount = useFormatMoney();
+  const open = s.status !== 'closed';
+
+  return (
+    <View className="gap-4 rounded-card border border-line bg-card p-4">
+      <View className="gap-1.5">
+        <Text className="text-base font-semibold text-ink">
+          {open ? 'Este corte hasta hoy' : 'Este corte'}
+        </Text>
+        <PeriodRow
+          label="Cargos del corte (con mensualidades MSI)"
+          value={formatAmount(s.total, currency)}
+        />
+        {s.tracked ? (
+          <>
+            {s.paid > 0 ? (
+              <PeriodRow
+                label={open ? 'Abonado por adelantado' : 'Pagado'}
+                value={`-${formatAmount(s.paid, currency)}`}
+              />
+            ) : null}
+            {s.remaining === 0 ? (
+              <Text className="text-sm font-semibold text-income">
+                {s.paidOn ? `Liquidado el ${formatShortDate(s.paidOn)}` : 'Liquidado'}
+              </Text>
+            ) : (
+              <View className="flex-row justify-between gap-3">
+                <Text
+                  className={`flex-shrink text-sm font-semibold ${s.overdue ? 'text-expense' : 'text-ink'}`}
+                >
+                  {s.overdue ? 'Vencido, falta' : open ? 'Por pagar al corte' : 'Falta'}
+                </Text>
+                <Text
+                  className={`text-sm font-semibold tabular-nums ${s.overdue ? 'text-expense' : 'text-ink'}`}
+                >
+                  {formatAmount(s.remaining, currency)}
+                </Text>
+              </View>
+            )}
+            {!open && s.carriedIn > 0 ? (
+              <Text className="text-xs tabular-nums text-warning">
+                Al cerrar arrastraba {formatAmount(s.carriedIn, currency)} sin pagar de cortes
+                anteriores.
+              </Text>
+            ) : null}
+          </>
+        ) : (
+          <Text className="text-xs text-ink-muted">
+            Es de antes de que agregaras la tarjeta, así que no sabemos cómo se pagó.
+          </Text>
+        )}
+      </View>
+
+      {s.categories.length ? (
+        <View className="gap-3 border-t border-line pt-3">
+          <Text className="text-base font-semibold text-ink">Por categoría</Text>
+          <CategoryBreakdown
+            total={s.categories.reduce((sum, c) => sum + c.amount, 0)}
+            categories={s.categories}
+          />
+        </View>
+      ) : null}
     </View>
   );
 }
