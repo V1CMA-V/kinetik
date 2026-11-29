@@ -6,17 +6,23 @@ import { Text } from '@/components/ui/text';
 import { Screen } from '@/components/screen';
 import { PrivacyToggle } from '@/components/ui/privacy-toggle';
 import { useAccounts } from '@/features/accounts/api';
+import { computePaymentRisks } from '@/features/accounts/payment-risk';
 import { useCreditCardStatements } from '@/features/accounts/statements';
+import { useCreditHealth } from '@/features/accounts/use-credit-health';
 import { usePaymentCoverage } from '@/features/accounts/use-payment-coverage';
 import { useBudgetProgress, useMonthSpending } from '@/features/budgets/api';
 import { BalanceHero } from '@/features/home/components/balance-hero';
+import { CreditHealthSection } from '@/features/home/components/credit-health';
 import { HomeSection } from '@/features/home/components/home-section';
 import { MonthSpendingSection } from '@/features/home/components/month-spending';
 import { MyAccounts } from '@/features/home/components/my-accounts';
 import { MyGoals } from '@/features/home/components/my-goals';
+import { PaymentRiskAlert } from '@/features/home/components/payment-risk-alert';
+import { PlanSummary } from '@/features/home/components/plan-summary';
 import { QuickActions } from '@/features/home/components/quick-actions';
 import { UpcomingCharges } from '@/features/home/components/upcoming-charges';
 import { UpcomingPayments } from '@/features/home/components/upcoming-payments';
+import { useFinancialPlan } from '@/features/plan/use-financial-plan';
 import { getDisplayName } from '@/features/profile/api';
 import { useSubscriptions } from '@/features/subscriptions/api';
 import { useMonthTransactions } from '@/features/transactions/api';
@@ -41,7 +47,14 @@ export default function HomeScreen() {
   const now = today();
   const accounts = useAccounts();
   const statements = useCreditCardStatements();
-  const { coverage } = usePaymentCoverage();
+  const { coverage, isPending: coveragePending, error: coverageError } = usePaymentCoverage();
+  const creditHealth = useCreditHealth();
+  const financialPlan = useFinancialPlan();
+  // Without loaded accounts every payment would look short, so wait for coverage.
+  const paymentRisks = useMemo(
+    () => (coveragePending || coverageError ? [] : computePaymentRisks(coverage.payments)),
+    [coverage.payments, coveragePending, coverageError],
+  );
   const spending = useMonthSpending(now);
   const previousSpending = useMonthSpending(addMonths(now, -1));
   const budget = useBudgetProgress(now);
@@ -118,6 +131,8 @@ export default function HomeScreen() {
           <Text className="mt-8 text-center text-expense">{error.message}</Text>
         ) : (
           <>
+            <PaymentRiskAlert risks={paymentRisks} />
+
             <View className="gap-6">
               <BalanceHero accounts={accounts.data ?? []} />
               <QuickActions />
@@ -129,6 +144,14 @@ export default function HomeScreen() {
                 unconfiguredCards={unconfiguredCards}
                 coverage={coverage}
               />
+            ) : null}
+
+            {!creditHealth.isPending && !creditHealth.error ? (
+              <CreditHealthSection health={creditHealth.health} />
+            ) : null}
+
+            {!financialPlan.isPending && !financialPlan.error && financialPlan.hasIncome ? (
+              <PlanSummary plan={financialPlan.plan} />
             ) : null}
 
             <MyAccounts accounts={accounts.data ?? []} />
