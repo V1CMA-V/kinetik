@@ -121,16 +121,18 @@ export function computePaymentCoverage({
   );
 
   const sameCurrency = cards.filter((c) => c.currency === currency);
+  // One payment per unpaid statement: an overdue one and the next one due are paid apart.
   const pending = sameCurrency
-    .filter((c) => !c.statement.isPaid)
-    .map((c) => ({
-      accountId: c.accountId,
-      name: c.name,
-      institution: c.institution,
-      amount: c.statement.remainingToPay,
-      dueDate: c.statement.dueDate,
-      daysUntilDue: c.statement.daysUntilDue,
-    }))
+    .flatMap((c) =>
+      c.statement.unpaidStatements.map((u) => ({
+        accountId: c.accountId,
+        name: c.name,
+        institution: c.institution,
+        amount: u.amount,
+        dueDate: u.dueDate,
+        daysUntilDue: u.daysUntilDue,
+      })),
+    )
     .sort((a, b) => a.dueDate.localeCompare(b.dueDate) || b.amount - a.amount);
 
   // Strictly after today and strictly before the last due date (see header).
@@ -166,16 +168,16 @@ export function computePaymentCoverage({
 
   const dueTotal = round2(payments.reduce((sum, p) => sum + p.amount, 0));
   const nextTotal = round2(
-    sameCurrency.reduce((sum, c) => sum + c.statement.currentPeriod.total, 0),
+    sameCurrency.reduce((sum, c) => sum + c.statement.currentPeriod.remaining, 0),
   );
   const nextStatements: NextStatement[] = sameCurrency
-    .filter((c) => c.statement.currentPeriod.total > 0)
+    .filter((c) => c.statement.currentPeriod.remaining > 0)
     .map((c) => ({
       accountId: c.accountId,
       name: c.name,
       cutDate: c.statement.nextCutDate,
       dueDate: c.statement.currentPeriod.dueDate,
-      amount: c.statement.currentPeriod.total,
+      amount: c.statement.currentPeriod.remaining,
     }))
     .sort((a, b) => a.dueDate.localeCompare(b.dueDate) || b.amount - a.amount);
   const incomeUntilLastDue = round2(paydays.length * payAmount);

@@ -1,19 +1,39 @@
 import { useQuery } from '@tanstack/react-query';
 import { useMemo } from 'react';
 
-import { addMonths, today } from '@/lib/date';
+import { addMonths, toISODate, today } from '@/lib/date';
 import { supabase } from '@/lib/supabase';
 
 import { accountKeys, useAccounts } from './api';
 import {
+  buildCardLedger,
+  type CardCycle,
+  type CardLedger,
+  type CardTransaction,
   computeCardStatement,
   type CreditCardStatement,
   forecastCardStatements,
 } from './credit-card';
 import type { CardForecasts } from './payments-by-month';
+import type { CycleCard } from './statements-by-cut';
 
 /** MSI plans run up to 24 months, so older purchases can't be billed anymore. */
 const HISTORY_MONTHS = 25;
+/** PostgREST returns at most 1000 rows per request. */
+const PAGE_SIZE = 1000;
+
+/** Cycle of a card, tracked from the day it was added to the app. */
+function cycleOf(card: {
+  statement_day: number | null;
+  payment_due_day: number | null;
+  created_at: string;
+}): CardCycle {
+  return {
+    statementDay: card.statement_day,
+    paymentDueDay: card.payment_due_day,
+    trackedSince: toISODate(new Date(card.created_at)),
+  };
+}
 
 export type CardPayment = {
   accountId: string;
@@ -54,13 +74,23 @@ export function useCreditCardStatements() {
     enabled: cardIds.length > 0,
     queryFn: async () => {
       const ids = cardIds.join(',');
-      const { data, error } = await supabase
-        .from('transactions')
-        .select('kind, account_id, to_account_id, amount, occurred_on, installment_months')
-        .or(`account_id.in.(${ids}),to_account_id.in.(${ids})`)
-        .gte('occurred_on', since);
-      if (error) throw error;
-      return data;
+      // Paged: a missing payment would throw off which statement each one settles.
+      const rows: CardTransaction[] = [];
+      for (let from = 0; ; from += PAGE_SIZE) {
+        const { data, error } = await supabase
+          .from('transactions')
+          .select(
+            'id, kind, account_id, to_account_id, amount, occurred_on, installment_months, category',
+          )
+          .or(`account_id.in.(${ids}),to_account_id.in.(${ids})`)
+          .gte('occurred_on', since)
+          .order('occurred_on', { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, from + PAGE_SIZE - 1);
+        if (error) throw error;
+        rows.push(...data);
+        if (data.length < PAGE_SIZE) return rows;
+      }
     },
   });
 
@@ -68,12 +98,17 @@ export function useCreditCardStatements() {
     const byAccount: Record<string, CreditCardStatement | null> = {};
     if (!transactions.data) return byAccount;
     for (const card of cards) {
-      byAccount[card.id] = computeCardStatement(
-        card.id,
-        { statementDay: card.statement_day, paymentDueDay: card.payment_due_day },
-        transactions.data,
-        now,
-      );
+      byAccount[card.id] = computeCardStatement(card.id, cycleOf(card), transactions.data, now);
+    }
+    return byAccount;
+  }, [cards, transactions.data, now]);
+
+  /** Every statement of each card with how it was paid, keyed by account id. */
+  const ledgers = useMemo(() => {
+    const byAccount: Record<string, CardLedger | null> = {};
+    if (!transactions.data) return byAccount;
+    for (const card of cards) {
+      byAccount[card.id] = buildCardLedger(card.id, cycleOf(card), transactions.data, now);
     }
     return byAccount;
   }, [cards, transactions.data, now]);
@@ -82,21 +117,18 @@ export function useCreditCardStatements() {
   const upcomingPayments = useMemo<CardPayment[]>(
     () =>
       cards
-        .flatMap((card) => {
-          const s = statements[card.id];
-          if (!s || s.isPaid) return [];
-          return [
-            {
-              accountId: card.id,
-              name: card.name,
-              institution: card.institution,
-              currency: card.currency,
-              amount: s.remainingToPay,
-              dueDate: s.dueDate,
-              daysUntilDue: s.daysUntilDue,
-            },
-          ];
-        })
+        // One per unpaid statement, so each due date gets its own reminder.
+        .flatMap((card) =>
+          (statements[card.id]?.unpaidStatements ?? []).map((u) => ({
+            accountId: card.id,
+            name: card.name,
+            institution: card.institution,
+            currency: card.currency,
+            amount: u.amount,
+            dueDate: u.dueDate,
+            daysUntilDue: u.daysUntilDue,
+          })),
+        )
         .sort((a, b) => a.dueDate.localeCompare(b.dueDate)),
     [cards, statements],
   );
@@ -131,20 +163,38 @@ export function useCreditCardStatements() {
           accountId: card.id,
           name: card.name,
           currency: card.currency,
-          forecasts: forecastCardStatements(
-            card.id,
-            { statementDay: card.statement_day, paymentDueDay: card.payment_due_day },
-            transactions.data,
-            now,
-          ),
+          forecasts: forecastCardStatements(card.id, cycleOf(card), transactions.data, now),
         },
       ];
     });
   }, [cards, transactions.data, now]);
 
+  /** Cards with a configured cycle (for statements of any month). */
+  const cycleCards = useMemo<CycleCard[]>(
+    () =>
+      cards.flatMap((card) =>
+        card.statement_day && card.payment_due_day
+          ? [
+              {
+                accountId: card.id,
+                name: card.name,
+                currency: card.currency,
+                statementDay: card.statement_day,
+                paymentDueDay: card.payment_due_day,
+                trackedSince: cycleOf(card).trackedSince ?? null,
+              },
+            ]
+          : [],
+      ),
+    [cards],
+  );
+
   return {
     statements,
     forecasts,
+    ledgers,
+    cycleCards,
+    cardTransactions: transactions.data,
     upcomingPayments,
     cardSummaries,
     isPending: accounts.isPending || (cardIds.length > 0 && transactions.isPending),

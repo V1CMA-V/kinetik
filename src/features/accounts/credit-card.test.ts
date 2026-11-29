@@ -1,4 +1,5 @@
 import {
+  buildCardLedger,
   type CardTransaction,
   computeCardStatement,
   forecastCardStatements,
@@ -105,14 +106,22 @@ describe('computeCardStatement', () => {
       TODAY,
     );
 
+    // The Oct 15 statement (MSI 1000) got only 100 + 500 of the payments, oldest
+    // first: 400 is overdue and carried into the Nov 15 statement.
     expect(s).toEqual({
       lastCutDate: '2026-11-15',
       nextCutDate: '2026-12-15',
-      dueDate: '2026-12-05',
-      daysUntilDue: 15,
-      statementAmount: 1800,
+      dueDate: '2026-11-05',
+      daysUntilDue: -15,
+      statementAmount: 2700,
       paidSinceCut: 500,
-      remainingToPay: 1300,
+      remainingToPay: 2200,
+      previousUnpaid: 400,
+      overdueAmount: 400,
+      unpaidStatements: [
+        { cutDate: '2026-10-15', dueDate: '2026-11-05', amount: 400, daysUntilDue: -15 },
+        { cutDate: '2026-11-15', dueDate: '2026-12-05', amount: 1800, daysUntilDue: 15 },
+      ],
       isPaid: false,
       currentPeriod: {
         charges: 300,
@@ -120,6 +129,8 @@ describe('computeCardStatement', () => {
         msiInstallments: 1000,
         msiPlans: 1,
         total: 1250,
+        prepaid: 0,
+        remaining: 1250,
         dueDate: '2027-01-05',
       },
       msiPending: 1000,
@@ -153,6 +164,150 @@ describe('computeCardStatement', () => {
     const s = computeCardStatement(CARD, CYCLE, [], '2026-12-10');
     expect(s?.dueDate).toBe('2026-12-05');
     expect(s?.daysUntilDue).toBe(-5);
+  });
+});
+
+describe('buildCardLedger', () => {
+  const ledgerOf = (txs: CardTransaction[], today = TODAY, trackedSince?: string) =>
+    buildCardLedger(CARD, { ...CYCLE, trackedSince }, txs, today)!;
+  const at = (ledger: ReturnType<typeof ledgerOf>, cut: string) =>
+    ledger.statements.find((s) => s.cutDate === cut)!;
+
+  it('applies payments to the oldest unpaid statement first', () => {
+    const ledger = ledgerOf([
+      tx({ amount: 1000, occurred_on: '2026-09-20' }), // Oct 15 cut
+      tx({ amount: 600, occurred_on: '2026-10-20' }), // Nov 15 cut
+      payment(400, '2026-10-30'), // only the Oct statement is closed
+      payment(900, '2026-11-18'),
+    ]);
+    expect(at(ledger, '2026-10-15')).toMatchObject({
+      paid: 1000,
+      remaining: 0,
+      paidOn: '2026-11-18',
+    });
+    expect(at(ledger, '2026-11-15')).toMatchObject({
+      paid: 300,
+      remaining: 300,
+      carriedIn: 600,
+    });
+  });
+
+  it('carries what was left unpaid into the next statement and marks it overdue', () => {
+    const s = computeCardStatement(
+      CARD,
+      CYCLE,
+      [
+        tx({ amount: 1000, occurred_on: '2026-09-20' }),
+        payment(700, '2026-10-30'),
+        tx({ amount: 500, occurred_on: '2026-10-20' }),
+      ],
+      TODAY,
+    )!;
+    expect(s.statementAmount).toBe(800); // 500 + 300 carried
+    expect(s.previousUnpaid).toBe(300);
+    expect(s.overdueAmount).toBe(300);
+    expect(s.remainingToPay).toBe(800);
+    expect(s.dueDate).toBe('2026-11-05');
+  });
+
+  it('prepays the statement in progress with what is left over', () => {
+    const s = computeCardStatement(
+      CARD,
+      CYCLE,
+      [
+        tx({ amount: 300, occurred_on: '2026-11-10' }),
+        tx({ amount: 200, occurred_on: '2026-11-17' }),
+        payment(450, '2026-11-18'),
+      ],
+      TODAY,
+    )!;
+    expect(s.isPaid).toBe(true);
+    expect(s.currentPeriod).toMatchObject({ total: 200, prepaid: 150, remaining: 50 });
+  });
+
+  it('does not track statements from before the card was added', () => {
+    const ledger = ledgerOf(
+      [
+        tx({ amount: 1000, occurred_on: '2026-08-20' }), // Sep 15 cut: before tracking
+        tx({ amount: 500, occurred_on: '2026-10-20' }), // Nov 15 cut
+        payment(5000, '2026-10-25'), // paying off the old debt
+      ],
+      TODAY,
+      '2026-10-25',
+    );
+    expect(at(ledger, '2026-09-15')).toMatchObject({ tracked: false, remaining: 0, total: 1000 });
+    // Tracking starts at the Oct 15 cut, so the payment covers what's billed since.
+    expect(at(ledger, '2026-11-15')).toMatchObject({ tracked: true, paid: 500, carriedIn: 0 });
+    expect(ledger.unapplied).toBe(4500);
+  });
+
+  it('does not prepay with a payment for the statement before tracking started', () => {
+    // Card added Nov 18: tracking starts at the Nov 15 cut. The Oct 30 payment
+    // paid the Oct 15 statement (from before the app), not the Nov 15 one.
+    const ledger = ledgerOf(
+      [tx({ amount: 700, occurred_on: '2026-11-01' }), payment(900, '2026-10-30')],
+      TODAY,
+      '2026-11-18',
+    );
+    expect(at(ledger, '2026-11-15')).toMatchObject({ tracked: true, paid: 0, remaining: 700 });
+  });
+
+  it('does not prepay with a payment for debt from before the first known statement', () => {
+    // History starts at the Dec 15 statement; the Dec 1 payment settled the
+    // Nov 15 one (out of the window, due Dec 5), so the Jan statement is unpaid.
+    const s = computeCardStatement(
+      CARD,
+      CYCLE,
+      [tx({ amount: 1000, occurred_on: '2026-12-01' }), payment(1000, '2026-12-01')],
+      '2026-12-20',
+    )!;
+    expect(s.remainingToPay).toBe(1000);
+  });
+
+  it('keeps a refund credit of the open statement out until it closes', () => {
+    const s = computeCardStatement(
+      CARD,
+      CYCLE,
+      [
+        tx({ amount: 1000, occurred_on: '2026-11-01' }),
+        tx({ kind: 'income', amount: 300, occurred_on: '2026-11-18' }),
+      ],
+      TODAY,
+    )!;
+    expect(s.remainingToPay).toBe(1000);
+  });
+
+  it('lists each unpaid statement with its own due date', () => {
+    const s = computeCardStatement(
+      CARD,
+      CYCLE,
+      [
+        tx({ amount: 1000, occurred_on: '2026-09-20' }), // Oct 15 cut, due Nov 5
+        tx({ amount: 500, occurred_on: '2026-10-20' }), // Nov 15 cut, due Dec 5
+      ],
+      TODAY,
+    )!;
+    expect(s.unpaidStatements).toEqual([
+      { cutDate: '2026-10-15', dueDate: '2026-11-05', amount: 1000, daysUntilDue: -15 },
+      { cutDate: '2026-11-15', dueDate: '2026-12-05', amount: 500, daysUntilDue: 15 },
+    ]);
+    expect(forecastCardStatements(CARD, CYCLE, [], TODAY)).toEqual([]);
+  });
+
+  it('groups charges by category, MSI included and withdrawals apart', () => {
+    const ledger = ledgerOf([
+      tx({ amount: 300, occurred_on: '2026-11-01', category: 'Comida' }),
+      tx({ amount: 200, occurred_on: '2026-11-02', category: 'Comida' }),
+      tx({ amount: 900, occurred_on: '2026-10-20', category: 'Hogar', installment_months: 3 }),
+      tx({ kind: 'transfer', to_account_id: DEBIT, amount: 100, occurred_on: '2026-11-03' }),
+      tx({ amount: 50, occurred_on: '2026-11-04' }),
+    ]);
+    expect(at(ledger, '2026-11-15').categories).toEqual([
+      { category: 'Comida', amount: 500 },
+      { category: 'Hogar', amount: 300 },
+      { category: 'Disposiciones', amount: 100 },
+      { category: 'Otros', amount: 50 },
+    ]);
   });
 });
 

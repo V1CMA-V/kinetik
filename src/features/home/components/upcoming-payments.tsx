@@ -122,7 +122,7 @@ export function UpcomingPayments({ cards, unconfiguredCards, coverage }: Props) 
                   ) : (
                     <>
                       <Text className="text-base font-semibold tabular-nums text-ink-muted">
-                        {formatAmount(s.currentPeriod.total, c.currency)}
+                        {formatAmount(s.currentPeriod.remaining, c.currency)}
                       </Text>
                       <Text className="text-xs text-ink-muted">al corte</Text>
                     </>

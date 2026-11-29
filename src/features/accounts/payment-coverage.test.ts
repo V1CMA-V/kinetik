@@ -15,6 +15,9 @@ const statement = (overrides: Partial<CreditCardStatement>): CreditCardStatement
   statementAmount: 0,
   paidSinceCut: 0,
   remainingToPay: 0,
+  previousUnpaid: 0,
+  overdueAmount: 0,
+  unpaidStatements: [],
   isPaid: true,
   currentPeriod: {
     charges: 0,
@@ -22,6 +25,8 @@ const statement = (overrides: Partial<CreditCardStatement>): CreditCardStatement
     msiInstallments: 0,
     msiPlans: 0,
     total: 0,
+    prepaid: 0,
+    remaining: 0,
     dueDate: '2026-12-30',
   },
   msiPending: 0,
@@ -45,7 +50,10 @@ const card = (
     statementAmount: remainingToPay,
     isPaid: remainingToPay === 0,
     dueDate,
-    currentPeriod: { ...statement({}).currentPeriod, total: nextTotal },
+    unpaidStatements: remainingToPay
+      ? [{ cutDate: '2026-11-10', dueDate, amount: remainingToPay, daysUntilDue: 4 }]
+      : [],
+    currentPeriod: { ...statement({}).currentPeriod, total: nextTotal, remaining: nextTotal },
   }),
 });
 

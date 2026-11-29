@@ -9,6 +9,9 @@
  *   income on the card. Payments: transfers into the card.
  * - MSI installment k (1..n) is billed in the statement that closes at the k-th
  *   cut on or after the purchase date.
+ * - Payments go to the oldest closed statement with something left to pay (as
+ *   banks apply them); what's left over prepays the statement in progress on
+ *   the payment date. Unpaid statements carry over to the following ones.
  */
 
 export type CardTransaction = {
@@ -18,6 +21,18 @@ export type CardTransaction = {
   amount: number;
   occurred_on: string;
   installment_months: number | null;
+  category?: string | null;
+};
+
+export type CardCycle = {
+  statementDay: number | null;
+  paymentDueDay: number | null;
+  /**
+   * Date the card was added to the app. Statements closed before the cut prior
+   * to it aren't tracked: the debt from back then is in the opening balance,
+   * and payments aren't matched to them. Omitted = every statement is tracked.
+   */
+  trackedSince?: string | null;
 };
 
 export type CreditCardStatement = {
@@ -29,16 +44,35 @@ export type CreditCardStatement = {
   dueDate: string;
   /** Negative when the due date already passed. */
   daysUntilDue: number;
-  /** "Pago para no generar intereses" of the last closed statement. */
+  /**
+   * "Pago para no generar intereses" of the last closed statement: its own
+   * charges plus what was still unpaid from earlier statements at its cut.
+   */
   statementAmount: number;
   paidSinceCut: number;
+  /** Left to pay of every closed statement (the last one and earlier unpaid ones). */
   remainingToPay: number;
+  /** Part of `remainingToPay` from statements before the last one. */
+  previousUnpaid: number;
+  /** Part of `remainingToPay` whose due date already passed. */
+  overdueAmount: number;
+  /** Every closed statement with something left, oldest first, each with its own due date. */
+  unpaidStatements: UnpaidStatement[];
   isPaid: boolean;
   /** Statement in progress, closing at `nextCutDate`. */
   currentPeriod: CurrentPeriod;
   /** Unbilled MSI installments (after the last cut). */
   msiPending: number;
   activeMsiPlans: number;
+};
+
+export type UnpaidStatement = {
+  cutDate: string;
+  dueDate: string;
+  /** Left to pay of this statement alone. */
+  amount: number;
+  /** Negative when the due date already passed. */
+  daysUntilDue: number;
 };
 
 export type CurrentPeriod = {
@@ -50,8 +84,12 @@ export type CurrentPeriod = {
   msiInstallments: number;
   /** MSI plans with an installment billed at the next cut. */
   msiPlans: number;
-  /** Estimated "pago para no generar intereses" of the next statement. */
+  /** Estimated "pago para no generar intereses" of the next statement (its own charges). */
   total: number;
+  /** Payments already applied to it (paid ahead, before its cut). */
+  prepaid: number;
+  /** `total` minus `prepaid`. */
+  remaining: number;
   /** Due date of the statement that closes at the next cut. */
   dueDate: string;
 };
@@ -121,44 +159,95 @@ export function installmentCuts(purchasedOn: string, months: number, statementDa
   return Array.from({ length: months }, (_, i) => shiftCut(first, i, statementDay));
 }
 
+/** Fallback for expenses saved without a category (same as budgets). */
+export const FALLBACK_CATEGORY = 'Otros';
+/** Cash withdrawals and transfers out of the card. */
+export const WITHDRAWAL_CATEGORY = 'Disposiciones';
+
+export type CategoryAmount = { category: string; amount: number };
+
+export type LedgerStatement = {
+  cutDate: string;
+  dueDate: string;
+  /** closed: already cut; open: in progress; upcoming: later, only known MSI. */
+  status: StatementStatus;
+  /** Non-MSI charges of the period. */
+  charges: number;
+  /** Refunds (income on the card) of the period. */
+  refunds: number;
+  /** MSI installments billed at this cut. */
+  msiInstallments: number;
+  /** Its own charges: charges - refunds + MSI, never negative. */
+  total: number;
+  /** Gross charges (purchases, withdrawals and MSI) by category, highest first. */
+  categories: CategoryAmount[];
+  /** False for statements from before the card was tracked: no payment status. */
+  tracked: boolean;
+  /** Payments applied to it (always 0 when untracked). */
+  paid: number;
+  /** `total` minus `paid` (always 0 when untracked). */
+  remaining: number;
+  /** Unpaid from earlier statements at its cut (carried into its payment). */
+  carriedIn: number;
+  /** Date of the payment that settled it; null while something is left. */
+  paidOn: string | null;
+  /** Closed, something left to pay and past its due date. */
+  overdue: boolean;
+};
+
+export type CardLedger = {
+  lastCutDate: string;
+  nextCutDate: string;
+  /** Oldest first, from the first statement with activity to the last known MSI. */
+  statements: LedgerStatement[];
+  /** Payments beyond everything owed (e.g. paying off debt from before the app). */
+  unapplied: number;
+};
+
+type Bucket = { charges: number; refunds: number; msi: number; categories: Map<string, number> };
+
+const dayAfter = (iso: string) => {
+  const { y, m, d } = parts(iso);
+  const next = new Date(y, m, d + 1);
+  return `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}`;
+};
+
 /**
- * Statement summary of a credit card. Returns `null` when the card has no
- * configured cycle. `transactions` may include unrelated rows; only those that
- * touch `accountId` are used.
+ * Every statement of a card with what it charged and how it was paid. Returns
+ * `null` when the card has no configured cycle. `transactions` may include
+ * unrelated rows; only those that touch `accountId` are used.
  */
-export function computeCardStatement(
+export function buildCardLedger(
   accountId: string,
-  cycle: { statementDay: number | null; paymentDueDay: number | null },
+  cycle: CardCycle,
   transactions: CardTransaction[],
   today: string,
-): CreditCardStatement | null {
-  const { statementDay, paymentDueDay } = cycle;
+): CardLedger | null {
+  const { statementDay, paymentDueDay, trackedSince } = cycle;
   if (!statementDay || !paymentDueDay) return null;
 
   const lastCutDate = cutOnOrBefore(today, statementDay);
-  const previousCutDate = shiftCut(lastCutDate, -1, statementDay);
   const nextCutDate = shiftCut(lastCutDate, 1, statementDay);
-  const dueDate = dueDateForCut(lastCutDate, paymentDueDay);
+  const trackedFrom = trackedSince ? cutOnOrBefore(trackedSince, statementDay) : null;
 
-  let statementAmount = 0;
-  let paidSinceCut = 0;
-  let currentCharges = 0;
-  let currentRefunds = 0;
-  let currentMsi = 0;
-  let currentMsiPlans = 0;
-  let msiPending = 0;
-  let activeMsiPlans = 0;
+  const buckets = new Map<string, Bucket>();
+  const bucketAt = (cut: string) => {
+    let b = buckets.get(cut);
+    if (!b) {
+      b = { charges: 0, refunds: 0, msi: 0, categories: new Map() };
+      buckets.set(cut, b);
+    }
+    return b;
+  };
+  const addCategory = (b: Bucket, category: string, amount: number) =>
+    b.categories.set(category, (b.categories.get(category) ?? 0) + amount);
 
+  const payments: { date: string; amount: number }[] = [];
   for (const t of transactions) {
     // Future-dated rows haven't happened yet.
     if (t.occurred_on > today) continue;
-
-    const inLastStatement = t.occurred_on > previousCutDate && t.occurred_on <= lastCutDate;
-    const inCurrentPeriod = t.occurred_on > lastCutDate;
-
     if (t.to_account_id === accountId) {
-      // Payment into the card.
-      if (inCurrentPeriod) paidSinceCut += t.amount;
+      if (t.account_id !== accountId) payments.push({ date: t.occurred_on, amount: t.amount });
       continue;
     }
     if (t.account_id !== accountId) continue;
@@ -166,51 +255,214 @@ export function computeCardStatement(
     if (t.kind === 'expense' && t.installment_months) {
       const cuts = installmentCuts(t.occurred_on, t.installment_months, statementDay);
       const amounts = installmentAmounts(t.amount, t.installment_months);
-      let pendingHere = false;
       cuts.forEach((cut, i) => {
-        if (cut === lastCutDate) statementAmount += amounts[i];
-        if (cut === nextCutDate) {
-          currentMsi += amounts[i];
-          currentMsiPlans += 1;
-        }
-        if (cut > lastCutDate) {
-          msiPending += amounts[i];
-          pendingHere = true;
-        }
+        const b = bucketAt(cut);
+        b.msi += amounts[i];
+        addCategory(b, t.category || FALLBACK_CATEGORY, amounts[i]);
       });
-      if (pendingHere) activeMsiPlans += 1;
       continue;
     }
 
-    // Expenses and cash withdrawals/transfers out of the card are charges.
-    const sign = t.kind === 'income' ? -1 : 1;
-    if (inLastStatement) statementAmount += sign * t.amount;
-    if (inCurrentPeriod) {
-      if (sign > 0) currentCharges += t.amount;
-      else currentRefunds += t.amount;
+    const b = bucketAt(cutOnOrAfter(t.occurred_on, statementDay));
+    if (t.kind === 'income') {
+      b.refunds += t.amount;
+    } else {
+      // Expenses and cash withdrawals/transfers out of the card are charges.
+      b.charges += t.amount;
+      addCategory(
+        b,
+        t.kind === 'transfer' ? WITHDRAWAL_CATEGORY : t.category || FALLBACK_CATEGORY,
+        t.amount,
+      );
     }
   }
 
-  statementAmount = Math.max(0, round2(statementAmount));
-  paidSinceCut = round2(paidSinceCut);
-  const remainingToPay = Math.max(0, round2(statementAmount - paidSinceCut));
+  // From the first statement with charges (at least the last closed one) to the
+  // last one with known MSI (at least the one in progress).
+  const known = [...buckets.keys()].sort();
+  const earliest = known[0];
+  const latest = known[known.length - 1];
+  const first = earliest && earliest < lastCutDate ? earliest : lastCutDate;
+  const last = latest && latest > nextCutDate ? latest : nextCutDate;
+  const cuts: string[] = [];
+  for (let i = 0; ; i++) {
+    const cut = shiftCut(first, i, statementDay);
+    if (cut > last) break;
+    cuts.push(cut);
+  }
+
+  const rows = cuts.map((cut) => {
+    const b = buckets.get(cut);
+    const own = round2((b?.charges ?? 0) - (b?.refunds ?? 0) + (b?.msi ?? 0));
+    const tracked = !trackedFrom || cut >= trackedFrom;
+    // Refunds beyond the charges of a closed statement are a credit, applied
+    // like a payment (an open one can still get charges that use it up).
+    if (own < 0 && tracked && cut <= lastCutDate) {
+      payments.push({ date: dayAfter(cut), amount: -own });
+    }
+    return {
+      cut,
+      bucket: b,
+      total: Math.max(0, own),
+      tracked,
+      paid: 0,
+      allocations: [] as { date: string; amount: number }[],
+    };
+  });
+
+  // Payments for debt the ledger doesn't know settled that debt, not ours:
+  // - up to the first tracked cut, they pay the untracked statement before it;
+  // - up to the due date of the statement before the first row (out of the
+  //   history window, or the opening debt of a new card), they pay that one.
+  const firstTracked = rows.find((r) => r.tracked);
+  const unknownDue = dueDateForCut(shiftCut(rows[0].cut, -1, statementDay), paymentDueDay);
+  const startsAfter = !firstTracked
+    ? null
+    : trackedFrom && trackedFrom > unknownDue
+      ? trackedFrom
+      : unknownDue;
+  let unapplied = 0;
+  const apply = (row: (typeof rows)[number], date: string, amount: number) => {
+    const take = round2(Math.min(amount, row.total - row.paid));
+    if (take <= 0) return amount;
+    row.paid = round2(row.paid + take);
+    row.allocations.push({ date, amount: take });
+    return round2(amount - take);
+  };
+
+  payments.sort((a, b) => a.date.localeCompare(b.date));
+  for (const p of payments) {
+    if (!startsAfter || p.date <= startsAfter) continue;
+    let left = p.amount;
+    // Oldest closed statement first (a payment on the cut day doesn't cover it yet)...
+    for (const row of rows) {
+      if (left <= 0 || row.cut >= p.date) break;
+      if (row.tracked) left = apply(row, p.date, left);
+    }
+    // ...then ahead, the statement in progress on the payment date.
+    const inProgress = rows.find((r) => r.cut >= p.date);
+    if (left > 0 && inProgress?.tracked) left = apply(inProgress, p.date, left);
+    unapplied = round2(unapplied + left);
+  }
+
+  const statements = rows.map((row, k): LedgerStatement => {
+    const status: StatementStatus =
+      row.cut <= lastCutDate ? 'closed' : row.cut === nextCutDate ? 'open' : 'upcoming';
+    const dueDate = dueDateForCut(row.cut, paymentDueDay);
+    const remaining = row.tracked ? round2(row.total - row.paid) : 0;
+    const carriedIn = round2(
+      rows.slice(0, k).reduce((sum, prev) => {
+        if (!prev.tracked) return sum;
+        const paidByCut = prev.allocations
+          .filter((a) => a.date <= row.cut)
+          .reduce((s, a) => s + a.amount, 0);
+        return sum + Math.max(0, prev.total - paidByCut);
+      }, 0),
+    );
+    return {
+      cutDate: row.cut,
+      dueDate,
+      status,
+      charges: round2(row.bucket?.charges ?? 0),
+      refunds: round2(row.bucket?.refunds ?? 0),
+      msiInstallments: round2(row.bucket?.msi ?? 0),
+      total: row.total,
+      categories: [...(row.bucket?.categories ?? new Map<string, number>()).entries()]
+        .map(([category, amount]) => ({ category, amount: round2(amount) }))
+        .filter((c) => c.amount > 0)
+        .sort((a, b) => b.amount - a.amount),
+      tracked: row.tracked,
+      paid: row.tracked ? row.paid : 0,
+      remaining,
+      carriedIn,
+      paidOn:
+        row.tracked && row.total > 0 && remaining === 0
+          ? (row.allocations[row.allocations.length - 1]?.date ?? null)
+          : null,
+      overdue: status === 'closed' && remaining > 0 && dueDate < today,
+    };
+  });
+
+  return { lastCutDate, nextCutDate, statements, unapplied };
+}
+
+/**
+ * Statement summary of a credit card. Returns `null` when the card has no
+ * configured cycle. `transactions` may include unrelated rows; only those that
+ * touch `accountId` are used.
+ */
+export function computeCardStatement(
+  accountId: string,
+  cycle: CardCycle,
+  transactions: CardTransaction[],
+  today: string,
+): CreditCardStatement | null {
+  const ledger = buildCardLedger(accountId, cycle, transactions, today);
+  const { statementDay } = cycle;
+  if (!ledger || !statementDay) return null;
+
+  const { lastCutDate, nextCutDate, statements } = ledger;
+  const lastStatement = statements.find((s) => s.cutDate === lastCutDate)!;
+  const open = statements.find((s) => s.cutDate === nextCutDate)!;
+  const unpaid = statements.filter((s) => s.status === 'closed' && s.remaining > 0);
+  const sum = (list: LedgerStatement[]) => round2(list.reduce((t, s) => t + s.remaining, 0));
+
+  const remainingToPay = sum(unpaid);
+  // With older statements unpaid, the payment that matters is the oldest one due.
+  const dueDate = unpaid[0]?.dueDate ?? lastStatement.dueDate;
+
+  let paidSinceCut = 0;
+  let currentMsiPlans = 0;
+  let msiPending = 0;
+  let activeMsiPlans = 0;
+  for (const t of transactions) {
+    if (t.occurred_on > today) continue;
+    if (t.to_account_id === accountId && t.account_id !== accountId) {
+      if (t.occurred_on > lastCutDate) paidSinceCut += t.amount;
+      continue;
+    }
+    if (t.account_id !== accountId || t.kind !== 'expense' || !t.installment_months) continue;
+    const cuts = installmentCuts(t.occurred_on, t.installment_months, statementDay);
+    const amounts = installmentAmounts(t.amount, t.installment_months);
+    let pendingHere = false;
+    cuts.forEach((cut, i) => {
+      if (cut === nextCutDate) currentMsiPlans += 1;
+      if (cut > lastCutDate) {
+        msiPending += amounts[i];
+        pendingHere = true;
+      }
+    });
+    if (pendingHere) activeMsiPlans += 1;
+  }
 
   return {
     lastCutDate,
     nextCutDate,
     dueDate,
     daysUntilDue: daysBetween(today, dueDate),
-    statementAmount,
-    paidSinceCut,
+    statementAmount: lastStatement.tracked
+      ? round2(lastStatement.total + lastStatement.carriedIn)
+      : lastStatement.total,
+    paidSinceCut: round2(paidSinceCut),
     remainingToPay,
+    previousUnpaid: sum(unpaid.filter((s) => s.cutDate < lastCutDate)),
+    overdueAmount: sum(unpaid.filter((s) => s.overdue)),
+    unpaidStatements: unpaid.map((s) => ({
+      cutDate: s.cutDate,
+      dueDate: s.dueDate,
+      amount: s.remaining,
+      daysUntilDue: daysBetween(today, s.dueDate),
+    })),
     isPaid: remainingToPay === 0,
     currentPeriod: {
-      charges: round2(currentCharges),
-      refunds: round2(currentRefunds),
-      msiInstallments: round2(currentMsi),
+      charges: open.charges,
+      refunds: open.refunds,
+      msiInstallments: open.msiInstallments,
       msiPlans: currentMsiPlans,
-      total: Math.max(0, round2(currentCharges - currentRefunds + currentMsi)),
-      dueDate: dueDateForCut(nextCutDate, paymentDueDay),
+      total: open.total,
+      prepaid: open.paid,
+      remaining: open.tracked ? open.remaining : open.total,
+      dueDate: open.dueDate,
     },
     msiPending: round2(msiPending),
     activeMsiPlans,
@@ -247,56 +499,47 @@ export type StatementForecast = {
 };
 
 /**
- * Payments a card has coming up, one per statement: the closed one (if anything
- * is left to pay), the one in progress and `upcoming` later ones with MSI
- * installments already billed to them. Statements with nothing to pay are skipped.
+ * Payments a card has coming up, one per statement: what's left of the closed
+ * ones (if anything), the one in progress (minus what was paid ahead) and
+ * `upcoming` later ones with MSI installments already billed to them.
+ * Statements with nothing to pay are skipped.
  */
 export function forecastCardStatements(
   accountId: string,
-  cycle: { statementDay: number | null; paymentDueDay: number | null },
+  cycle: CardCycle,
   transactions: CardTransaction[],
   today: string,
   upcoming = 2,
 ): StatementForecast[] {
   const statement = computeCardStatement(accountId, cycle, transactions, today);
+  const ledger = buildCardLedger(accountId, cycle, transactions, today);
   const { statementDay, paymentDueDay } = cycle;
-  if (!statement || !statementDay || !paymentDueDay) return [];
+  if (!statement || !ledger || !statementDay || !paymentDueDay) return [];
 
   const forecasts: StatementForecast[] = [
-    {
-      cutDate: statement.lastCutDate,
-      dueDate: statement.dueDate,
-      status: 'closed',
-      amount: statement.remainingToPay,
-    },
+    // One per closed statement still unpaid, each due on its own date.
+    ...statement.unpaidStatements.map((u) => ({
+      cutDate: u.cutDate,
+      dueDate: u.dueDate,
+      status: 'closed' as const,
+      amount: u.amount,
+    })),
     {
       cutDate: statement.nextCutDate,
       dueDate: statement.currentPeriod.dueDate,
       status: 'open',
-      amount: statement.currentPeriod.total,
+      amount: statement.currentPeriod.remaining,
     },
   ];
 
-  const laterCuts = Array.from({ length: upcoming }, (_, i) =>
-    shiftCut(statement.nextCutDate, i + 1, statementDay),
-  );
-  const msiByCut = new Map(laterCuts.map((cut) => [cut, 0]));
-  for (const t of transactions) {
-    if (t.occurred_on > today || t.account_id !== accountId) continue;
-    if (t.kind !== 'expense' || !t.installment_months) continue;
-    const cuts = installmentCuts(t.occurred_on, t.installment_months, statementDay);
-    const amounts = installmentAmounts(t.amount, t.installment_months);
-    cuts.forEach((cut, i) => {
-      const sum = msiByCut.get(cut);
-      if (sum !== undefined) msiByCut.set(cut, sum + amounts[i]);
-    });
-  }
-  for (const cut of laterCuts) {
+  for (let i = 1; i <= upcoming; i++) {
+    const cut = shiftCut(statement.nextCutDate, i, statementDay);
+    const later = ledger.statements.find((s) => s.cutDate === cut);
     forecasts.push({
       cutDate: cut,
       dueDate: dueDateForCut(cut, paymentDueDay),
       status: 'upcoming',
-      amount: round2(msiByCut.get(cut) ?? 0),
+      amount: later?.msiInstallments ?? 0,
     });
   }
 

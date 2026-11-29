@@ -211,7 +211,7 @@ export default function PaymentsScreen() {
                 <View>
                   {payments.map((p, i) => (
                     <Pressable
-                      key={p.accountId}
+                      key={`${p.accountId}-${p.dueDate}`}
                       accessibilityRole="button"
                       onPress={() =>
                         router.push({ pathname: '/accounts/[id]', params: { id: p.accountId } })
