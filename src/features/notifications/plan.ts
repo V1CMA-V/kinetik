@@ -5,6 +5,10 @@
  * Rules:
  * - Every reminder fires at 09:00 local time.
  * - Card payments: one `daysBefore` days before the due date and one on the due date.
+ * - Payments at risk (`short` ones from `computePaymentRisks`, governed by
+ *   `cardReminders`): one "Pago en riesgo" `RISK_DAYS_BEFORE` days before the due
+ *   date. If that moment already passed but the due date is still ahead, it fires
+ *   at the next 09:00 instead, as long as that's before the due date's 09:00.
  * - Subscriptions (active only): one `daysBefore` days before the next charge.
  * - Paydays (with an income profile): one the day before, summarizing the card
  *   payments due from that payday until the next one, and one on the payday
@@ -33,7 +37,10 @@ export const MAX_PAYDAYS = 4;
 /** Income category preselected when registering a payday. */
 export const PAYDAY_CATEGORY = 'Nómina';
 
-export type ReminderKind = 'card' | 'subscription' | 'payday';
+/** Days before the due date of the "Pago en riesgo" reminder. */
+export const RISK_DAYS_BEFORE = 5;
+
+export type ReminderKind = 'card' | 'risk' | 'subscription' | 'payday';
 
 /** Prefill for the new-transaction screen when a payday reminder is tapped. */
 export type PaydayIncomeParams = {
@@ -66,6 +73,18 @@ export type PlanCardPayment = {
   dueDate: string;
 };
 
+/** A card payment you can't cover by its due date (a `short` `PaymentRisk`). */
+export type PlanPaymentRisk = {
+  accountId: string;
+  name: string;
+  institution: string | null;
+  currency: string;
+  amount: number;
+  /** Money missing for this payment. */
+  shortfall: number;
+  dueDate: string;
+};
+
 export type PlanSubscription = {
   id: string;
   name: string;
@@ -86,6 +105,8 @@ export type PlanInput = {
   subscriptionReminders: boolean;
   paydayReminders: boolean;
   cardPayments: PlanCardPayment[];
+  /** Short payments only; omitted = none. */
+  paymentRisks?: PlanPaymentRisk[];
   subscriptions: PlanSubscription[];
   /** `null` = no income profile. */
   income: PlanIncome | null;
@@ -138,6 +159,26 @@ export function planReminders(input: PlanInput): Reminder[] {
         body: hideAmounts
           ? `Paga tu ${card} hoy para no generar intereses.`
           : `Paga ${money} de tu ${card} hoy para no generar intereses.`,
+      });
+    }
+  }
+
+  if (input.cardReminders) {
+    for (const r of input.paymentRisks ?? []) {
+      if (r.shortfall <= 0) continue;
+      const date = riskMoment(r.dueDate, now);
+      if (!date) continue;
+      const card = [r.institution, r.name].filter(Boolean).join(' ');
+      const due = formatShortDate(r.dueDate);
+      push({
+        id: `risk:${r.accountId}:${r.dueDate}`,
+        kind: 'risk',
+        targetId: r.accountId,
+        date,
+        title: 'Pago en riesgo',
+        body: hideAmounts
+          ? `No te alcanza para pagar tu ${card} antes del ${due}. Revisa tu plan de pagos.`
+          : `Te faltan ${formatMoney(r.shortfall, r.currency)} para pagar tu ${card} antes del ${due}. Paga al menos el mínimo para evitar comisiones.`,
       });
     }
   }
@@ -207,6 +248,19 @@ export function planReminders(input: PlanInput): Reminder[] {
   return reminders
     .sort((a, b) => a.date.getTime() - b.date.getTime() || a.id.localeCompare(b.id))
     .slice(0, MAX_REMINDERS);
+}
+
+/**
+ * When the "Pago en riesgo" reminder fires: `RISK_DAYS_BEFORE` days before the due
+ * date, or the next 09:00 if that passed and it's still before the due date's 09:00.
+ */
+function riskMoment(dueDate: string, now: Date): Date | null {
+  const planned = reminderMoment(dueDate, RISK_DAYS_BEFORE);
+  if (planned.getTime() > now.getTime()) return planned;
+  const next = new Date(now);
+  next.setHours(REMINDER_HOUR, 0, 0, 0);
+  if (next.getTime() <= now.getTime()) next.setDate(next.getDate() + 1);
+  return next.getTime() < reminderMoment(dueDate).getTime() ? next : null;
 }
 
 /** Body of the "Mañana te pagan" reminder. */

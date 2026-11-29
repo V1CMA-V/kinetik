@@ -3,13 +3,21 @@ import { router } from 'expo-router';
 import { useEffect, useMemo, useState } from 'react';
 import { AppState } from 'react-native';
 
+import { DEFAULT_CURRENCY } from '@/features/accounts/constants';
+import { computePaymentRisks } from '@/features/accounts/payment-risk';
 import { useCreditCardStatements } from '@/features/accounts/statements';
+import { usePaymentCoverage } from '@/features/accounts/use-payment-coverage';
 import { useIncomeProfile } from '@/features/income/api';
 import { useSubscriptions } from '@/features/subscriptions/api';
 import { useSettingsStore } from '@/stores/settings-store';
 
 import { useNotificationPermission } from './permission';
-import { type PaydayIncomeParams, planReminders, type PlanSubscription } from './plan';
+import {
+  type PaydayIncomeParams,
+  type PlanPaymentRisk,
+  planReminders,
+  type PlanSubscription,
+} from './plan';
 import {
   applyReminderPlan,
   cancelAllReminders,
@@ -60,11 +68,33 @@ export function useReminderScheduler() {
     [subscriptions.data],
   );
 
+  // Card payments you can't cover by their due date ("Pago en riesgo").
+  const { coverage, isPending: coveragePending, error: coverageError } = usePaymentCoverage();
+  const paymentRisks = useMemo<PlanPaymentRisk[]>(
+    () =>
+      computePaymentRisks(coverage.payments)
+        .filter((r) => r.level === 'short')
+        .map((r) => ({
+          accountId: r.accountId,
+          name: r.name,
+          institution: r.institution,
+          // Coverage only adds up this currency.
+          currency: DEFAULT_CURRENCY,
+          amount: r.amount,
+          shortfall: r.shortfall,
+          dueDate: r.dueDate,
+        })),
+    [coverage.payments],
+  );
+
   const active = enabled && permission === 'granted';
   // Only (re)schedule from complete data; on errors keep what is already scheduled.
+  // Coverage needs the accounts too: without them every payment would look short.
   const ready =
     !cards.isPending &&
     !cards.error &&
+    !coveragePending &&
+    !coverageError &&
     !subscriptions.error &&
     planSubscriptions !== undefined &&
     // Income is optional: a failed load (or refetch) never blocks card/subscription reminders.
@@ -89,6 +119,7 @@ export function useReminderScheduler() {
         subscriptionReminders,
         paydayReminders,
         cardPayments,
+        paymentRisks,
         subscriptions: planSubscriptions ?? [],
         income,
       });
@@ -105,6 +136,7 @@ export function useReminderScheduler() {
     subscriptionReminders,
     paydayReminders,
     cardPayments,
+    paymentRisks,
     planSubscriptions,
     income,
     focusTick,
@@ -123,6 +155,7 @@ function useReminderNavigation() {
     const kind = data?.kind;
     if (
       kind !== 'card' &&
+      kind !== 'risk' &&
       kind !== 'subscription' &&
       kind !== 'payday' &&
       kind !== 'partner-transaction' &&
@@ -160,6 +193,11 @@ function useReminderNavigation() {
       // `push` so a fresh form opens even if this screen is already mounted.
       if (income) router.push({ pathname: '/transactions/new', params: income });
       else router.navigate('/accounts/payments');
+      return;
+    }
+    if (kind === 'risk') {
+      // Not enough money for a card payment: open the payment plan.
+      router.navigate('/accounts/payments');
       return;
     }
     router.navigate(kind === 'card' ? '/accounts' : '/transactions/subscriptions');

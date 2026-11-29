@@ -1,12 +1,14 @@
 import {
   MAX_PAYDAYS,
   MAX_REMINDERS,
+  type PlanPaymentRisk,
   type PlanIncome,
   type PlanInput,
   type PlanSubscription,
   planReminders,
   planSignature,
   reminderMoment,
+  RISK_DAYS_BEFORE,
 } from '@/features/notifications/plan';
 
 const subscription = (overrides: Partial<PlanSubscription>): PlanSubscription => ({
@@ -253,5 +255,87 @@ describe('planSignature', () => {
     const hidden = paydayInput({ hideAmounts: true });
     const other = paydayInput({ hideAmounts: true, income: income({ pay_amount: 13000 }) });
     expect(planSignature(planReminders(other))).not.toBe(planSignature(planReminders(hidden)));
+  });
+});
+
+describe('planReminders: payments at risk', () => {
+  const risk = (overrides: Partial<PlanPaymentRisk> = {}): PlanPaymentRisk => ({
+    accountId: 'c9',
+    name: 'Sams',
+    institution: 'Invex',
+    currency: 'MXN',
+    amount: 7722,
+    shortfall: 5366,
+    dueDate: '2026-12-02',
+    ...overrides,
+  });
+  const risks = (overrides: Partial<PlanInput>) =>
+    planReminders(
+      input({ cardPayments: [], subscriptions: [], paymentRisks: [risk()], ...overrides }),
+    ).filter((r) => r.kind === 'risk');
+
+  it('fires RISK_DAYS_BEFORE days before the due date at 09:00', () => {
+    const [r] = risks({});
+    expect(RISK_DAYS_BEFORE).toBe(5);
+    expect(r).toEqual({
+      id: 'risk:c9:2026-12-02',
+      kind: 'risk',
+      targetId: 'c9',
+      date: new Date(2026, 10, 27, 9),
+      title: 'Pago en riesgo',
+      body: 'Te faltan $5,366.00 para pagar tu Invex Sams antes del 2 dic. Paga al menos el mínimo para evitar comisiones.',
+    });
+  });
+
+  it('fires at the next 09:00 when the planned moment already passed', () => {
+    // Real case: Nov 29 at noon, due Dec 2 -> Nov 30 09:00.
+    expect(risks({ now: new Date(2026, 10, 29, 12) }).map((r) => r.date)).toEqual([
+      new Date(2026, 10, 30, 9),
+    ]);
+    // Before 09:00: later today.
+    expect(risks({ now: new Date(2026, 10, 29, 7) }).map((r) => r.date)).toEqual([
+      new Date(2026, 10, 29, 9),
+    ]);
+  });
+
+  it('skips it when the next 09:00 is the due date itself or later', () => {
+    expect(risks({ now: new Date(2026, 11, 1, 10) })).toEqual([]);
+    expect(risks({ now: new Date(2026, 11, 2, 8) })).toEqual([]);
+    expect(risks({ now: new Date(2026, 11, 5, 10) })).toEqual([]);
+  });
+
+  it('still fires the day before when the app opens early that day', () => {
+    expect(risks({ now: new Date(2026, 11, 1, 8) }).map((r) => r.date)).toEqual([
+      new Date(2026, 11, 1, 9),
+    ]);
+  });
+
+  it('hides amounts when asked', () => {
+    expect(risks({ hideAmounts: true })[0].body).toBe(
+      'No te alcanza para pagar tu Invex Sams antes del 2 dic. Revisa tu plan de pagos.',
+    );
+  });
+
+  it('is governed by cardReminders', () => {
+    expect(risks({ cardReminders: false })).toEqual([]);
+  });
+
+  it('skips risks without a shortfall and works without the input', () => {
+    expect(risks({ paymentRisks: [risk({ shortfall: 0 })] })).toEqual([]);
+    expect(risks({ paymentRisks: undefined })).toEqual([]);
+  });
+
+  it('plans one reminder per risky payment', () => {
+    const plan = risks({
+      paymentRisks: [
+        risk(),
+        risk({ accountId: 'c8', name: 'Oro', institution: null, dueDate: '2026-12-10' }),
+      ],
+    });
+    expect(plan.map((r) => [r.id, r.date])).toEqual([
+      ['risk:c9:2026-12-02', new Date(2026, 10, 27, 9)],
+      ['risk:c8:2026-12-10', new Date(2026, 11, 5, 9)],
+    ]);
+    expect(plan[1].body).toContain('tu Oro antes del 10 dic');
   });
 });
