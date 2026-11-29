@@ -8,6 +8,12 @@ import { MonthSwitcher } from '@/components/ui/month-switcher';
 import { DEFAULT_CURRENCY } from '@/features/accounts/constants';
 import { groupPaymentsByMonth } from '@/features/accounts/payments-by-month';
 import { useCreditCardStatements } from '@/features/accounts/statements';
+import { currentCuts, groupStatementsByCutMonth } from '@/features/accounts/statements-by-cut';
+import { Chip } from '@/components/ui/chip';
+import {
+  CardStatementsByCut,
+  CurrentCardCuts,
+} from '@/features/analysis/components/card-statements-by-cut';
 import { useOwnMonthIncome } from '@/features/analysis/api';
 import { CardPaymentsByMonth } from '@/features/analysis/components/card-payments-by-month';
 import { CashflowCard } from '@/features/analysis/components/cashflow-card';
@@ -107,6 +113,28 @@ export default function AnalysisScreen() {
         : [],
     [isCurrentMonth, cardStatements.forecasts, month],
   );
+  // Card statements by cut: where each card stands today in the current month,
+  // the statements whose cut falls in the selected month otherwise.
+  const [cardView, setCardView] = useState<'cut' | 'payment'>('cut');
+  const { cycleCards, cardTransactions } = cardStatements;
+  const now = today();
+  const cuts = useMemo(() => {
+    if (!cardTransactions) return null;
+    const byMonth = groupStatementsByCutMonth(
+      cycleCards,
+      cardTransactions,
+      month,
+      now,
+      DEFAULT_CURRENCY,
+    );
+    return isCurrentMonth
+      ? ({
+          kind: 'current',
+          cuts: currentCuts(cycleCards, cardTransactions, now, DEFAULT_CURRENCY),
+          month: byMonth,
+        } as const)
+      : ({ kind: 'month', month: byMonth } as const);
+  }, [isCurrentMonth, cycleCards, cardTransactions, month, now]);
 
   const showIncomePrompt = scope !== 'shared' && incomeProfile.data === null;
 
@@ -195,10 +223,34 @@ export default function AnalysisScreen() {
               <IncomePrompt />
             ) : null}
 
-            {paymentMonths.length ? (
+            {cardStatements.cycleCards.length ? (
               <View className="gap-3">
-                <Text className="text-lg font-bold text-ink">Tarjetas por mes de pago</Text>
-                <CardPaymentsByMonth months={paymentMonths} />
+                <Text className="text-lg font-bold text-ink">Tarjetas</Text>
+                {paymentMonths.length ? (
+                  <View accessibilityRole="radiogroup" className="flex-row gap-2">
+                    <Chip
+                      label="Por corte"
+                      selected={cardView === 'cut'}
+                      onPress={() => setCardView('cut')}
+                    />
+                    <Chip
+                      label="Por pago"
+                      selected={cardView === 'payment'}
+                      onPress={() => setCardView('payment')}
+                    />
+                  </View>
+                ) : null}
+                {cardView === 'payment' && paymentMonths.length ? (
+                  <CardPaymentsByMonth months={paymentMonths} />
+                ) : cuts?.kind === 'current' ? (
+                  <CurrentCardCuts cuts={cuts.cuts} month={cuts.month} monthName={monthName} />
+                ) : cuts?.kind === 'month' ? (
+                  <CardStatementsByCut month={cuts.month} monthName={monthName} />
+                ) : cardStatements.error ? (
+                  <Text className="text-sm text-expense">{cardStatements.error.message}</Text>
+                ) : (
+                  <ActivityIndicator />
+                )}
               </View>
             ) : null}
 

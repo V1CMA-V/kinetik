@@ -13,8 +13,9 @@ type Props = {
   /** Highest spending first. */
   categories: { category: string; amount: number }[];
   /** Budgets of the month by category. */
-  budgets: Map<string, CategoryProgress>;
-  onPressCategory: (category: string) => void;
+  budgets?: Map<string, CategoryProgress>;
+  /** Omitted = rows are not pressable. */
+  onPressCategory?: (category: string) => void;
 };
 
 /** Categories with their own color in the stacked bar; the rest share the last one. */
@@ -23,8 +24,15 @@ const REST_COLOR = 'bg-outline/40';
 
 const colorAt = (i: number) => SEGMENT_COLORS[i] ?? REST_COLOR;
 
+const NO_BUDGETS = new Map<string, CategoryProgress>();
+
 /** Stacked composition bar + one row per category with its budget marker. */
-export function CategoryBreakdown({ total, categories, budgets, onPressCategory }: Props) {
+export function CategoryBreakdown({
+  total,
+  categories,
+  budgets = NO_BUDGETS,
+  onPressCategory,
+}: Props) {
   const formatAmount = useFormatMoney();
   const colors = useThemeColors();
 
@@ -72,9 +80,10 @@ export function CategoryBreakdown({ total, categories, budgets, onPressCategory 
           return (
             <Pressable
               key={c.category}
-              accessibilityRole="button"
-              accessibilityLabel={`Ver movimientos de ${c.category}`}
-              onPress={() => onPressCategory(c.category)}
+              accessibilityRole={onPressCategory ? 'button' : undefined}
+              accessibilityLabel={onPressCategory ? `Ver movimientos de ${c.category}` : undefined}
+              disabled={!onPressCategory}
+              onPress={() => onPressCategory?.(c.category)}
               className="gap-1.5 rounded-xl py-2 active:opacity-60"
             >
               <View className="flex-row items-center justify-between gap-3">
@@ -88,12 +97,14 @@ export function CategoryBreakdown({ total, categories, budgets, onPressCategory 
                 <Text className="text-base font-semibold tabular-nums text-ink">
                   {formatAmount(c.amount)}
                 </Text>
-                <Icon
-                  ios="chevron.right"
-                  android="chevron_right"
-                  color={colors['ink-muted']}
-                  size={16}
-                />
+                {onPressCategory ? (
+                  <Icon
+                    ios="chevron.right"
+                    android="chevron_right"
+                    color={colors['ink-muted']}
+                    size={16}
+                  />
+                ) : null}
               </View>
 
               <View className="h-4 justify-center">
