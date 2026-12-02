@@ -5,6 +5,7 @@ export default function AnalysisLayout() {
     <Stack screenOptions={{ headerShown: false }}>
       <Stack.Screen name="index" />
       <Stack.Screen name="category" />
+      <Stack.Screen name="cut-category" />
     </Stack>
   );
 }

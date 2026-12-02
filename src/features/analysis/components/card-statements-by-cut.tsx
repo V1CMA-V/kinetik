@@ -35,14 +35,23 @@ function Footnote() {
 }
 
 /** Card statements of the month their cut falls in, whatever month they're due. */
-export function CardStatementsByCut({ month, monthName }: { month: CutMonth; monthName: string }) {
+export function CardStatementsByCut({
+  month,
+  monthName,
+  selectedMonth,
+}: {
+  month: CutMonth;
+  monthName: string;
+  /** Any `YYYY-MM-DD` of the month on screen, to open a category's charges. */
+  selectedMonth: string;
+}) {
   if (!month.statements.length) {
     return <Text className="text-sm text-ink-muted">Sin cortes con cargos en {monthName}.</Text>;
   }
   return (
     <View className="gap-3">
       <StatementGroup title={`Cortes de ${monthName}`} group={month} />
-      <CutCategories group={month} monthName={monthName} />
+      <CutCategories group={month} monthName={monthName} selectedMonth={selectedMonth} />
       <Footnote />
     </View>
   );
@@ -57,11 +66,14 @@ export function CurrentCardCuts({
   cuts,
   month,
   monthName,
+  selectedMonth,
 }: {
   cuts: CurrentCuts;
   /** Statements whose cut falls in the current month, for the category breakdown. */
   month: CutMonth;
   monthName: string;
+  /** Any `YYYY-MM-DD` of the current month, to open a category's charges. */
+  selectedMonth: string;
 }) {
   const colors = useThemeColors();
   const [showPaid, setShowPaid] = useState(false);
@@ -110,7 +122,7 @@ export function CurrentCardCuts({
           group={open}
         />
       ) : null}
-      <CutCategories group={month} monthName={monthName} />
+      <CutCategories group={month} monthName={monthName} selectedMonth={selectedMonth} />
       <Footnote />
     </View>
   );
@@ -214,7 +226,15 @@ function PaymentBadge({ statement: s }: { statement: CutMonthStatement }) {
 }
 
 /** What the statements of a month were spent on, MSI installments included. */
-export function CutCategories({ group, monthName }: { group: CutMonth; monthName: string }) {
+export function CutCategories({
+  group,
+  monthName,
+  selectedMonth,
+}: {
+  group: CutMonth;
+  monthName: string;
+  selectedMonth: string;
+}) {
   if (!group.categories.length) return null;
   const total = group.categories.reduce((sum, c) => sum + c.amount, 0);
   return (
@@ -227,7 +247,16 @@ export function CutCategories({ group, monthName }: { group: CutMonth; monthName
           Compras, disposiciones y mensualidades MSI, antes de devoluciones.
         </Text>
       </View>
-      <CategoryBreakdown total={total} categories={group.categories} />
+      <CategoryBreakdown
+        total={total}
+        categories={group.categories}
+        onPressCategory={(category) =>
+          router.push({
+            pathname: '/analysis/cut-category',
+            params: { category, month: selectedMonth },
+          })
+        }
+      />
     </View>
   );
 }

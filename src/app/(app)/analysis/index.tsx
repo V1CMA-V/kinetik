@@ -243,9 +243,18 @@ export default function AnalysisScreen() {
                 {cardView === 'payment' && paymentMonths.length ? (
                   <CardPaymentsByMonth months={paymentMonths} />
                 ) : cuts?.kind === 'current' ? (
-                  <CurrentCardCuts cuts={cuts.cuts} month={cuts.month} monthName={monthName} />
+                  <CurrentCardCuts
+                    cuts={cuts.cuts}
+                    month={cuts.month}
+                    monthName={monthName}
+                    selectedMonth={month}
+                  />
                 ) : cuts?.kind === 'month' ? (
-                  <CardStatementsByCut month={cuts.month} monthName={monthName} />
+                  <CardStatementsByCut
+                    month={cuts.month}
+                    monthName={monthName}
+                    selectedMonth={month}
+                  />
                 ) : cardStatements.error ? (
                   <Text className="text-sm text-expense">{cardStatements.error.message}</Text>
                 ) : (
