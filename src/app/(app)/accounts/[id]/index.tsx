@@ -10,6 +10,7 @@ import { Chip } from '@/components/ui/chip';
 import { MonthSwitcher } from '@/components/ui/month-switcher';
 import { useAccount } from '@/features/accounts/api';
 import { ACCOUNT_TYPE_SHORT } from '@/features/accounts/components/account-card';
+import { MsiPlansCard } from '@/features/accounts/components/msi-plans-card';
 import { ACCOUNT_TYPE_COLOR } from '@/features/accounts/constants';
 import {
   type CreditCardStatement,
@@ -18,6 +19,7 @@ import {
   shiftStatementCut,
   statementPeriod,
 } from '@/features/accounts/credit-card';
+import { activeMsiPlans } from '@/features/accounts/msi-plans';
 import { useCreditCardStatements } from '@/features/accounts/statements';
 import { statementAt } from '@/features/accounts/statements-by-cut';
 import { CategoryBreakdown } from '@/features/analysis/components/category-breakdown';
@@ -59,6 +61,14 @@ export default function AccountDetailScreen() {
   const transactions = useAccountTransactions(id, range.start, range.end);
   const shownStatement =
     byPeriod && shownCut ? statementAt(statements.ledgers[id], shownCut) : null;
+  const cardTransactions = statements.cardTransactions;
+  const msiPlans = useMemo(
+    () =>
+      isCredit && statementDay && cardTransactions
+        ? activeMsiPlans(id, statementDay, cardTransactions, today())
+        : [],
+    [isCredit, statementDay, cardTransactions, id],
+  );
 
   // Money in: income and transfers into the account (card payments, for credit cards).
   // Money out: expenses and transfers out of it.
@@ -201,6 +211,8 @@ export default function AccountDetailScreen() {
                 <CurrentPeriodCard statement={statement} currency={current.currency} />
               </>
             ) : null}
+
+            {msiPlans.length ? <MsiPlansCard plans={msiPlans} currency={current.currency} /> : null}
 
             <View className="flex-row gap-3">
               <Pressable
