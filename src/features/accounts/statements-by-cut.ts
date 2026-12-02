@@ -10,8 +10,13 @@ import {
   type CardLedger,
   type CardTransaction,
   type CategoryAmount,
+  cutOnOrAfter,
   cutOnOrBefore,
+  FALLBACK_CATEGORY,
+  installmentAmounts,
+  installmentCuts,
   type LedgerStatement,
+  WITHDRAWAL_CATEGORY,
 } from './credit-card';
 
 export type CycleCard = {
@@ -123,6 +128,65 @@ export function currentCuts(
     hasPending: closed.some((s) => s.remaining > 0),
     open: toGroup(open),
   };
+}
+
+export type CutCharge<T extends CardTransaction> = {
+  transaction: T;
+  statement: CutMonthStatement;
+  /** What it adds to the statement: the whole charge, or one MSI installment. */
+  amount: number;
+  /** Which MSI installment the statement bills; null for regular charges. */
+  installment: { number: number; of: number } | null;
+};
+
+/**
+ * Charges of one category behind `groupStatementsByCutMonth(...).categories`:
+ * the same statements and the same rules as the card ledger (MSI bills one
+ * installment per cut, transfers out of the card are disposiciones).
+ * Earliest cut first, newest charge first within each statement.
+ */
+export function cutMonthCharges<T extends CardTransaction>(
+  cards: CycleCard[],
+  transactions: T[],
+  month: string,
+  today: string,
+  currency: string,
+  category: string,
+): CutCharge<T>[] {
+  const { statements } = groupStatementsByCutMonth(cards, transactions, month, today, currency);
+  const charges: CutCharge<T>[] = [];
+  for (const statement of statements) {
+    const card = cards.find((c) => c.accountId === statement.accountId);
+    if (!card) continue;
+    const found: CutCharge<T>[] = [];
+    for (const t of transactions) {
+      if (t.occurred_on > today || t.account_id !== card.accountId) continue;
+      if (t.to_account_id === card.accountId || t.kind === 'income') continue;
+
+      if (t.kind === 'expense' && t.installment_months) {
+        if ((t.category || FALLBACK_CATEGORY) !== category) continue;
+        const k = installmentCuts(t.occurred_on, t.installment_months, card.statementDay).indexOf(
+          statement.cutDate,
+        );
+        if (k < 0) continue;
+        found.push({
+          transaction: t,
+          statement,
+          amount: installmentAmounts(t.amount, t.installment_months)[k],
+          installment: { number: k + 1, of: t.installment_months },
+        });
+        continue;
+      }
+
+      const charged = t.kind === 'transfer' ? WITHDRAWAL_CATEGORY : t.category || FALLBACK_CATEGORY;
+      if (charged !== category) continue;
+      if (cutOnOrAfter(t.occurred_on, card.statementDay) !== statement.cutDate) continue;
+      found.push({ transaction: t, statement, amount: t.amount, installment: null });
+    }
+    found.sort((a, b) => b.transaction.occurred_on.localeCompare(a.transaction.occurred_on));
+    charges.push(...found);
+  }
+  return charges;
 }
 
 /** The statement of a card that closes at `cut`, if the card had one. */

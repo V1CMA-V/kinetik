@@ -1,6 +1,7 @@
 import type { CardTransaction } from '@/features/accounts/credit-card';
 import {
   currentCuts,
+  cutMonthCharges,
   type CycleCard,
   groupStatementsByCutMonth,
 } from '@/features/accounts/statements-by-cut';
@@ -157,5 +158,63 @@ describe('currentCuts', () => {
     expect(cuts.closed.statements).toMatchObject([
       { accountId: SAMS, remaining: 0, paidOn: '2026-11-20' },
     ]);
+  });
+});
+
+describe('cutMonthCharges', () => {
+  const withId = (id: string, overrides: Partial<CardTransaction>) => ({ ...tx(overrides), id });
+
+  it('lists the charges behind a category of the cuts of a month', () => {
+    const transactions = [
+      withId('a', { amount: 800, occurred_on: '2026-10-20', category: 'Compras' }),
+      withId('b', { amount: 300, occurred_on: '2026-11-05', category: 'Compras' }),
+      withId('c', { amount: 500, occurred_on: '2026-11-01', category: 'Gasolina' }),
+      // Next statement (cuts Dec 7).
+      withId('d', { amount: 200, occurred_on: '2026-11-10', category: 'Compras' }),
+      // MSI from September: installment 3 of 6 lands on the Nov 7 cut.
+      withId('e', {
+        amount: 600,
+        occurred_on: '2026-09-01',
+        category: 'Compras',
+        installment_months: 6,
+      }),
+      withId('f', {
+        amount: 150,
+        occurred_on: '2026-11-20',
+        account_id: BBVA,
+        category: 'Compras',
+      }),
+      withId('g', { kind: 'income', amount: 50, occurred_on: '2026-11-02', category: 'Compras' }),
+    ];
+    const charges = cutMonthCharges(CARDS, transactions, '2026-11-01', TODAY, 'MXN', 'Compras');
+    expect(
+      charges.map((c) => [c.transaction.id, c.statement.cutDate, c.amount, c.installment]),
+    ).toEqual([
+      ['b', '2026-11-07', 300, null],
+      ['a', '2026-11-07', 800, null],
+      ['e', '2026-11-07', 100, { number: 3, of: 6 }],
+      // BBVA cuts on the 31st, clamped to Nov 30.
+      ['f', '2026-11-30', 150, null],
+    ]);
+
+    const group = groupStatementsByCutMonth(CARDS, transactions, '2026-11-01', TODAY, 'MXN');
+    const compras = group.categories.find((c) => c.category === 'Compras')?.amount;
+    expect(charges.reduce((sum, c) => sum + c.amount, 0)).toBe(compras);
+  });
+
+  it('lists transfers out of the card as disposiciones', () => {
+    const transactions = [
+      withId('a', {
+        kind: 'transfer',
+        to_account_id: DEBIT,
+        amount: 1000,
+        occurred_on: '2026-11-03',
+      }),
+    ];
+    expect(
+      cutMonthCharges(CARDS, transactions, '2026-11-01', TODAY, 'MXN', 'Disposiciones').map(
+        (c) => c.transaction.id,
+      ),
+    ).toEqual(['a']);
   });
 });

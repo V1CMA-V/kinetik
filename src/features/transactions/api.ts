@@ -17,6 +17,7 @@ export const transactionKeys = {
   month: (month: string) => [...transactionKeys.all, 'month', month] as const,
   history: () => [...transactionKeys.all, 'history'] as const,
   detail: (id: string) => [...transactionKeys.all, 'detail', id] as const,
+  byIds: (ids: string[]) => [...transactionKeys.all, 'ids', ...ids] as const,
   account: (accountId: string, start: string, end: string) =>
     [...transactionKeys.all, 'account', accountId, start, end] as const,
 };
@@ -83,6 +84,23 @@ export function useAccountTransactions(accountId: string, start: string, end: st
         .order('created_at', { ascending: false });
       if (error) throw error;
       return data;
+    },
+  });
+}
+
+/** Transactions by id, keyed by id (ids of a card statement, for example). */
+export function useTransactionsByIds(ids: string[]) {
+  const sorted = [...ids].sort();
+  return useQuery({
+    queryKey: transactionKeys.byIds(sorted),
+    enabled: sorted.length > 0,
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from('transactions')
+        .select(TRANSACTION_SELECT)
+        .in('id', sorted);
+      if (error) throw error;
+      return new Map(data.map((t) => [t.id, t]));
     },
   });
 }

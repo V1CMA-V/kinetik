@@ -75,7 +75,7 @@ export function useCreditCardStatements() {
     queryFn: async () => {
       const ids = cardIds.join(',');
       // Paged: a missing payment would throw off which statement each one settles.
-      const rows: CardTransaction[] = [];
+      const rows: (CardTransaction & { id: string })[] = [];
       for (let from = 0; ; from += PAGE_SIZE) {
         const { data, error } = await supabase
           .from('transactions')
